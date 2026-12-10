@@ -1,0 +1,29 @@
+S.E.A.T.S. race test
+run at      2026-12-10 17:41 UTC
+database    PostgreSQL 17.12 in Docker, on the same machine as the client
+client      Python 3.13.0 on Windows 11
+setup       50 racers per round, each with its own connection and transaction,
+            writing as sae_allocator; the winner keeps its transaction open 200 ms
+            deadlock_timeout for racing sessions: 50ms (how fast colliding inserts are detected; it does not change what is allowed)
+
+[same_legs]  expected winners per round: 1
+  rounds                    200
+  winners per round         min 1, max 1
+  losing attempts           9800, all rejected by the database:
+    berth taken (23P01)                         6486
+    deadlock on a simultaneous insert (40P01)   3314
+  losers blocked behind the winner's open transaction: 9739 of 9800 (99%)
+  round time                p50 1160 ms, p95 2598 ms, max 2680 ms
+  database state matched the reported winners in every round: yes
+
+[adjacent_legs]  expected winners per round: 2
+  rounds                    200
+  winners per round         min 2, max 2
+  losing attempts           9600, all rejected by the database:
+    berth taken (23P01)                         6598
+    deadlock on a simultaneous insert (40P01)   3002
+  losers blocked behind the winner's open transaction: 9485 of 9600 (99%)
+  round time                p50 824 ms, p95 1470 ms, max 1486 ms
+  database state matched the reported winners in every round: yes
+
+RESULT: PASS

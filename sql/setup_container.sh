@@ -5,7 +5,7 @@
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 C=sae-pg17
-docker run -d --name $C -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=sae postgres:17 >/dev/null
+docker run -d --name $C -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=sae postgres:17 >/dev/null
 until docker exec $C pg_isready -U postgres -q; do sleep 1; done
 docker exec $C bash -c "apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-17-pgvector >/dev/null"
 docker restart $C >/dev/null            # the package upgrade replaces server libraries; restart to load them

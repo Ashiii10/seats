@@ -11,8 +11,9 @@ The design docs and SQL use the working name *Seat Allocation Engine*. Use the `
 ## Current state
 
 - **Built:** the database layer. That covers the PostgreSQL 17 schema (58 tables in 6 schemas), per-service database roles, seeds, reconciliation checks I1–I9, and a 43-case database test suite written in bash and SQL.
-- **Not built:** all Python code, including the allocator, Booking API, waiting room, jobs, payments and AI assistant.
-- **Not measured:** throughput and latency. Every load figure in `docs/` is a design target.
+- **Built (Python):** `src/sae/holds.py`, which writes a hold through the exclusion constraint and classifies rejections, and the race test in `tests/integration/` (build plan step 2). Results are in `tests/results/race_output.txt`.
+- **Not built:** the allocator's in-memory decisions, Booking API, waiting room, jobs, payments and AI assistant.
+- **Not measured:** throughput and latency at design load. Every load figure in `docs/` is a design target.
 
 ## Where things are
 
@@ -44,12 +45,24 @@ bash sql/setup_container.sh         # PostgreSQL 17 + pgvector, build, tests, re
 
 If you change SQL, rerun the whole suite and say what passed. Never edit `tests/results/` by hand; regenerate it.
 
+**Python race test** (needs the container above, which listens on `127.0.0.1:55432`):
+
+```bash
+.venv/Scripts/python -m pytest tests/integration -q        # 10 rounds per scenario at server defaults (~5 min)
+.venv/Scripts/python tests/integration/race.py --rounds 200 --out tests/results/race_output.txt   # ~8 min
+```
+
+The full run lowers `deadlock_timeout` to 50 ms for the racing sessions only. With 50 simultaneous inserts, PostgreSQL resolves many collisions with its deadlock detector. At the default 1 s, each round takes about 16 s; at 50 ms, about 1 s. The setting changes detection speed, not what is allowed, and the report states it.
+
 ## Rules that must not be broken
 
 1. **The database is the last line against double booking.** Never weaken, drop or bypass the `no_double_booking` exclusion constraint on `inv.seat_allocations`. It needs PostgreSQL 17: version 16 rejects exclusion constraints on partitioned tables.
 2. **Free seats by changing status, never by DELETE.** Set the status to `RELEASED` or `CANCELLED` with `ended_at` and `end_reason`.
 3. **Only the allocator writes inventory.** That covers `seat_allocations`, `bookings`, `booking_passengers`, `waitlist_entries` and live `quota_inventory`. The API, jobs and AI roles must stay unable to write them; tests T13, T14 and T30 check this.
-4. **Detect conflicts by SQLSTATE, not by constraint name.** `23P01` means an exclusion conflict: the cache drifted, so reload that train run and class. `SA001` means the allocator was fenced: stop processing the partition immediately.
+4. **Detect conflicts by SQLSTATE, not by constraint name.**
+   - `23P01` means an exclusion conflict: the cache drifted, so reload that train run and class.
+   - `40P01` (deadlock) or `40001` (serialization failure) on an insert means two writers collided at the same instant. PostgreSQL aborted this transaction; retry the whole transaction (`RetryableConflict` in `src/sae/holds.py`). The race test found this.
+   - `SA001` means the allocator was fenced: stop processing the partition immediately.
 5. **Memory follows the database.** Change in-memory inventory only after the commit succeeds.
    - If one command fails, roll back its savepoint **and** its in-memory overlay together.
    - If the whole transaction fails, discard the batch's overlay and don't acknowledge the messages.
@@ -73,7 +86,7 @@ The README, docs and the owner's resume must claim **only what has been measured
 Work in this order. Each step ends with tests that pass.
 
 1. **Booking core.** A Python allocator that decides berths in memory and writes holds through the exclusion constraint.
-2. **Race test.** 50 concurrent sessions book one berth for the same legs; exactly one may win. Repeat the run many times and record the results.
+2. **Race test.** *Done:* `tests/integration/race.py`. 50 concurrent sessions book one berth; exactly the right number win, every round. Results are in `tests/results/race_output.txt`.
 3. **Idempotency keys.** A retried request returns the same booking.
 4. **Measured results.** Tests, plus real numbers in the README.
 5. **Waiting room and Redis Streams**, then a Locust load test at design load.

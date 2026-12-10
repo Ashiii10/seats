@@ -1,4 +1,3 @@
-# db_tests.sh run on PostgreSQL 17.12 — 2026-11-19T12:11Z
 --- concurrency (writes as sae_allocator)
 PASS  T1 50 concurrent holds on one berth -> exactly 1 wins, 49 fail with SQLSTATE 23P01
 PASS  T2 adjacent legs [0,2) + [2,5) on one berth both allowed
