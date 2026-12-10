@@ -1,0 +1,9 @@
+I1_double_booked_pairs = 0
+I2_quota_over_capacity = 0
+I3_rac_over_capacity = 0
+I4_passenger_allocation_mismatch = 479
+I5_stale_holds = 0
+I6_money_mismatch = 0
+I7_outbox_lag_seconds = 0
+I8_allocation_outside_journey = 0
+I9_stale_uncaptured_payments = 0

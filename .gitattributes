@@ -1,0 +1,4 @@
+# Shell and SQL files run inside a Linux container: keep LF line endings on every OS.
+* text=auto
+*.sh  text eol=lf
+*.sql text eol=lf

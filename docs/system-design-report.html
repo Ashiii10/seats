@@ -1,0 +1,826 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Seat Allocation Engine Design</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600;700&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<style>
+/* Layout: timetable-board feel. Sticky contents rail on wide screens, single reading column (~70ch) beside it; stacks on phones. */
+:root {
+  --bg: #f5f7fa;
+  --surface: #ffffff;
+  --fg: #16202c;
+  --muted: #566476;
+  --line: #d6dde6;
+  --accent: #0a58a8;       /* signal blue: the hot path, the chosen option */
+  --accent-soft: #e3eef9;
+  --amber: #a86a00;        /* caution: assumptions to verify */
+  --amber-soft: #fbf1df;
+  --ok: #1d7a46;
+  --bad: #b3261e;
+  --code-bg: #eef2f6;
+  --font-display: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e141b; --surface: #141c25; --fg: #e4eaf1; --muted: #9aa8b8; --line: #283442;
+    --accent: #5ea6f0; --accent-soft: #15283c; --amber: #e2a94a; --amber-soft: #2c2312;
+    --ok: #5cc48a; --bad: #f08a80; --code-bg: #1a2430; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e141b; --surface: #141c25; --fg: #e4eaf1; --muted: #9aa8b8; --line: #283442;
+  --accent: #5ea6f0; --accent-soft: #15283c; --amber: #e2a94a; --amber-soft: #2c2312;
+  --ok: #5cc48a; --bad: #f08a80; --code-bg: #1a2430; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--fg);
+  font-family: var(--font-body); font-size: 16px; line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.shell { max-width: 1240px; margin: 0 auto; display: grid; grid-template-columns: 1fr; gap: 40px; padding-block: 32px 80px; }
+@media (min-width: 1040px) { .shell { grid-template-columns: 230px minmax(0, 1fr); } }
+main { min-width: 0; max-width: 860px; }
+nav.toc { font-size: 14px; }
+@media (min-width: 1040px) { nav.toc { position: sticky; top: calc(env(safe-area-inset-top, 0px) + 24px); align-self: start; max-height: calc(100vh - 48px); overflow-y: auto; } }
+nav.toc .toc-label { font-family: var(--font-display); text-transform: uppercase; letter-spacing: .08em; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+nav.toc ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; counter-reset: toc; }
+nav.toc a { color: var(--fg); text-decoration: none; display: block; padding: 4px 8px; border-left: 2px solid var(--line); }
+nav.toc a:hover, nav.toc a:focus-visible { border-left-color: var(--accent); color: var(--accent); outline: none; }
+@media (max-width: 1039px) { nav.toc ol { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); } }
+
+h1, h2, h3 { font-family: var(--font-display); line-height: 1.15; text-wrap: balance; margin: 0; }
+h1 { font-size: clamp(2rem, 4.5vw, 2.9rem); font-weight: 700; letter-spacing: -.01em; }
+h2 { font-size: 1.75rem; font-weight: 600; margin-top: 64px; padding-top: 16px; border-top: 1px solid var(--line); scroll-margin-top: 24px; }
+h3 { font-size: 1.2rem; font-weight: 600; margin-top: 32px; }
+.sec-no { font-family: var(--font-mono); font-size: .8em; color: var(--muted); font-weight: 400; margin-right: .4em; }
+p, ul, ol { margin: 12px 0; max-width: 70ch; }
+li { margin: 4px 0; }
+a { color: var(--accent); }
+code, .mono { font-family: var(--font-mono); font-size: .88em; }
+code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+pre.code { background: var(--code-bg); padding: 14px 16px; border-radius: 6px; overflow-x: auto; font-family: var(--font-mono); font-size: 13px; line-height: 1.5; margin: 16px 0; }
+strong { font-weight: 600; }
+
+.eyebrow { font-family: var(--font-display); text-transform: uppercase; letter-spacing: .1em; font-size: 13px; color: var(--accent); font-weight: 600; }
+.lede { font-size: 1.15rem; color: var(--muted); max-width: 62ch; margin-top: 14px; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-top: 18px; font-size: 14px; color: var(--muted); }
+.meta span strong { color: var(--fg); }
+
+.board { margin-top: 28px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.board-head { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 10px 16px; background: var(--accent); color: #fff; font-family: var(--font-display); letter-spacing: .06em; text-transform: uppercase; font-size: 13px; }
+.board-row { display: grid; grid-template-columns: 1fr; gap: 4px 16px; padding: 12px 16px; border-top: 1px solid var(--line); }
+@media (min-width: 640px) { .board-row { grid-template-columns: 210px minmax(0, 1fr); } }
+.board-row .k { font-family: var(--font-display); font-weight: 600; }
+.board-row .v { min-width: 0; color: var(--fg); }
+
+.verdict { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 20px 0; }
+.verdict div { padding: 12px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+.verdict .num { font-family: var(--font-display); font-size: 1.7rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.verdict .lbl { font-size: 13px; color: var(--muted); }
+.verdict .num.ok { color: var(--ok); }
+
+.note { border-left: 3px solid var(--amber); background: var(--amber-soft); padding: 10px 14px; border-radius: 0 6px 6px 0; margin: 16px 0; max-width: 70ch; }
+.note.blue { border-left-color: var(--accent); background: var(--accent-soft); }
+.note p { margin: 4px 0; }
+
+.tablewrap { overflow-x: auto; margin: 16px 0; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-family: var(--font-display); font-weight: 600; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); background: var(--code-bg); white-space: nowrap; }
+tr:last-child td { border-bottom: none; }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+tr.chosen td { background: var(--accent-soft); }
+.pill { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px; white-space: nowrap; font-family: var(--font-display); letter-spacing: .03em; }
+.pill.ok { color: var(--ok); border: 1px solid var(--ok); }
+.pill.bad { color: var(--bad); border: 1px solid var(--bad); }
+.pill.warn { color: var(--amber); border: 1px solid var(--amber); }
+.pill.blue { color: var(--accent); border: 1px solid var(--accent); }
+
+figure { margin: 24px 0; }
+.diagram { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px; color: var(--fg); }
+.diagram svg { display: block; width: 100%; min-width: 720px; height: auto; }
+figcaption { font-size: 14px; color: var(--muted); margin-top: 8px; max-width: 70ch; }
+pre.mermaid { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px; overflow-x: auto; margin: 0; }
+
+.steps { counter-reset: step; list-style: none; padding: 0; }
+.steps > li { counter-increment: step; position: relative; padding-left: 40px; margin: 10px 0; }
+.steps > li::before { content: counter(step); position: absolute; left: 0; top: 1px; width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid var(--accent); color: var(--accent); font-family: var(--font-mono); font-size: 13px; display: grid; place-items: center; }
+
+.two { display: grid; grid-template-columns: 1fr; gap: 16px; }
+@media (min-width: 760px) { .two { grid-template-columns: 1fr 1fr; } }
+.two > div { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 12px 16px; }
+.two h4 { margin: 0 0 6px; font-family: var(--font-display); font-size: 1rem; }
+.two ul { margin: 6px 0; padding-left: 18px; }
+
+footer { margin-top: 64px; padding-top: 16px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+</style>
+
+<div class="shell">
+<nav class="toc" aria-label="Contents">
+  <div class="toc-label">Contents</div>
+  <ol>
+    <li><a href="#summary">Summary</a></li>
+    <li><a href="#requirements">1 · Scope &amp; requirements</a></li>
+    <li><a href="#architecture">2 · Architecture</a></li>
+    <li><a href="#inventory">3 · Inventory model</a></li>
+    <li><a href="#hotpath">4 · Booking hot path</a></li>
+    <li><a href="#concurrency">5 · Concurrency &amp; consistency</a></li>
+    <li><a href="#workflows">6 · Other workflows</a></li>
+    <li><a href="#controls">7 · Real-time controls</a></li>
+    <li><a href="#actors">8 · Actors &amp; RBAC</a></li>
+    <li><a href="#data">9 · Data design</a></li>
+    <li><a href="#observability">10 · Validation &amp; metrics</a></li>
+    <li><a href="#agents">11 · Agent workflows</a></li>
+    <li><a href="#vector">12 · Vector database</a></li>
+    <li><a href="#stack">13 · Tech stack</a></li>
+    <li><a href="#scale">14 · Scale &amp; failure</a></li>
+    <li><a href="#security">15 · Security</a></li>
+    <li><a href="#future">16 · Gaps &amp; future</a></li>
+    <li><a href="#validation">17 · How this was validated</a></li>
+  </ol>
+</nav>
+
+<main>
+<header id="summary">
+  <div class="eyebrow">System design &amp; architecture report</div>
+  <h1>Seat Allocation Engine</h1>
+  <p class="lede">An IRCTC-style train reservation engine built to stay correct when tens of thousands of people press "Book" in the same second. This report explains what the system is made of, how a booking moves through it, and why each decision was taken.</p>
+  <div class="meta">
+    <span><strong>Version</strong> 1.1 · 19 Nov 2026 · revised after independent review</span>
+    <span><strong>Companion</strong> implementation-spec.md (tables, roles, seeds)</span>
+    <span><strong>Stack</strong> Python 3.12+ · PostgreSQL 17 · Redis</span>
+  </div>
+
+  <div class="board" role="table" aria-label="Key decisions">
+    <div class="board-head"><span>Key decisions</span><span class="mono">STATUS: VALIDATED ON PG 17.12</span></div>
+    <div class="board-row"><div class="k">No double booking</div><div class="v">Guaranteed by a PostgreSQL exclusion constraint on (berth, RAC slot, journey legs), so it holds even if application code is wrong.</div></div>
+    <div class="board-row"><div class="k">Spikes become a queue</div><div class="v">A waiting room shuffles everyone who arrived before opening time, then admits people at the rate the allocators can serve.</div></div>
+    <div class="board-row"><div class="k">One writer per train-class</div><div class="v">Every decision for one train run and class goes through a single allocator process, in order. No lock fights, no retry storms.</div></div>
+    <div class="board-row"><div class="k">Hold, pay, confirm</div><div class="v">Seats are held for 10 minutes during payment. Expiry checks the payment first, so a user who paid in time never loses the seat; a payment that arrives after expiry is re-allocated or refunded automatically.</div></div>
+    <div class="board-row"><div class="k">Controls without deploys</div><div class="v">Ops change admission rates, limits, quota windows and kill switches live. The database decides how risky a change is, and risky changes need a second person.</div></div>
+    <div class="board-row"><div class="k">AI with no shortcuts</div><div class="v">A Claude assistant finds options and alternatives, but waits in the same queue, never pays, and confirms with the user before holding seats.</div></div>
+    <div class="board-row"><div class="k">Vector search, kept small</div><div class="v">Only for rule and FAQ answers, inside PostgreSQL (pgvector). Never used for availability or fares.</div></div>
+  </div>
+
+  <div class="verdict" aria-label="Validation results">
+    <div><div class="num ok">43 / 43</div><div class="lbl">concurrency &amp; security tests passed</div></div>
+    <div><div class="num">58</div><div class="lbl">tables, all created and seeded</div></div>
+    <div><div class="num ok">0</div><div class="lbl">overlapping bookings after 300 random concurrent holds</div></div>
+    <div><div class="num">29</div><div class="lbl">issues found and fixed: 4 by running it, 25 by independent review</div></div>
+  </div>
+</header>
+
+<!-- 1 -->
+<h2 id="requirements"><span class="sec-no">1</span>Scope &amp; requirements</h2>
+<p>This is a standalone system that models Indian Railways reservations. It is <strong>not connected to IRCTC</strong> and does not automate IRCTC. It exists to learn and demonstrate how a high-contention booking system stays correct.</p>
+
+<h3>Functional</h3>
+<ul>
+  <li>Search trains between stations, see availability and fares by class and quota (General, Tatkal, Premium Tatkal, Ladies, Senior Citizen).</li>
+  <li>Book up to 6 passengers per PNR (4 for Tatkal). Each passenger gets a confirmed berth (CNF), a shared berth (RAC), or a waitlist number (WL).</li>
+  <li>Hold seats during payment; confirm on payment; release on timeout.</li>
+  <li>Cancel with rule-based refunds; promote RAC and WL passengers in order.</li>
+  <li>Prepare reservation charts on schedule; TTEs mark no-shows and allot vacant berths on board.</li>
+  <li>Bookings by passengers, licensed travel agents, counter clerks and an AI assistant, each with its own permissions.</li>
+  <li>Operations staff watch the system live and change its controls without a deploy.</li>
+</ul>
+
+<h3>Non-functional targets</h3>
+<div class="tablewrap"><table>
+  <thead><tr><th>Property</th><th>Target</th><th>Why it matters</th></tr></thead>
+  <tbody>
+    <tr><td>Oversell</td><td class="num"><strong>0, always</strong></td><td>Two people on one berth is the failure that matters most.</td></tr>
+    <tr><td>Spike</td><td class="num">~100k queued, ~5k req/s admitted</td><td>Tatkal opens at 10:00 and 11:00 sharp; demand arrives in one burst.</td></tr>
+    <tr><td>Allocation decision</td><td class="num">p99 &lt; 500 ms after admission</td><td>Users get a definite answer quickly once it is their turn.</td></tr>
+    <tr><td>Availability read</td><td class="num">p95 &lt; 150 ms, ≤ 2 s stale</td><td>Search traffic is far larger than booking traffic.</td></tr>
+    <tr><td>Payment to confirmed</td><td class="num">p99 &lt; 5 s</td><td>No user should pay and be left without a ticket.</td></tr>
+    <tr><td>Fairness</td><td>arrival before opening gives no advantage</td><td>Removes the edge bots get from firing requests at 09:59:59.999.</td></tr>
+  </tbody>
+</table></div>
+
+<h3>Rules as configuration</h3>
+<p>Railway rules change often, so every rule value is a configuration row with a validity date, not code. Values below were checked against public sources on 19 Nov 2026.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Rule</th><th>Value used</th><th>Confidence</th></tr></thead>
+  <tbody>
+    <tr><td>Advance reservation period</td><td>60 days (cut from 120 on 1 Nov 2024)</td><td><span class="pill ok">high</span></td></tr>
+    <tr><td>Tatkal opening</td><td>1 day before the train leaves its origin station · AC 10:00 · non-AC 11:00 · agents blocked first 30 min</td><td><span class="pill ok">high</span></td></tr>
+    <tr><td>Aadhaar KYC for Tatkal</td><td>mandatory since July 2025</td><td><span class="pill ok">high</span></td></tr>
+    <tr><td>First chart</td><td>05:01–14:00 departures: 20:00 previous day · otherwise 8 h before (10 h for 00:00–05:00)</td><td><span class="pill warn">verify</span></td></tr>
+    <tr><td>KYC-only opening window</td><td>15 minutes (sources conflict)</td><td><span class="pill warn">verify</span></td></tr>
+    <tr><td>Monthly ticket cap</td><td>24 with KYC / 12 without (2022 order)</td><td><span class="pill warn">verify</span></td></tr>
+  </tbody>
+</table></div>
+<div class="note"><p><strong>Which date a window counts from.</strong> Tatkal opens one day before the train leaves its <em>origin</em> station, even for a passenger who boards a day later. If a train starts on the 3rd and you board on the 4th, Tatkal opens on the 2nd. Each window records its basis (origin or boarding date), and the schema stores both dates.</p></div>
+
+<!-- 2 -->
+<h2 id="architecture"><span class="sec-no">2</span>Architecture</h2>
+<p>Reads and writes take different paths. Search and availability are served from caches and read queries. Every <em>change</em> to seat inventory goes through one path: waiting room, Booking API, a partitioned stream, and the single allocator that owns that train and class.</p>
+
+<figure>
+<div class="diagram">
+<svg viewBox="0 0 1100 600" role="img" aria-label="Component diagram: clients pass through an edge gateway and a waiting room to the Booking API, which sends commands into Redis Stream partitions; one allocator per partition writes to PostgreSQL. Payment service, jobs, control plane, AI assistant and observability sit around this path." font-family="IBM Plex Sans, system-ui, sans-serif" font-size="12">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker>
+    <marker id="ahb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2f80d1"/></marker>
+  </defs>
+  <g fill="none" stroke="currentColor" stroke-width="1.3">
+    <!-- clients -->
+    <text x="90" y="72" text-anchor="middle" fill="currentColor" stroke="none" font-weight="600">Clients</text>
+    <rect x="20" y="86" width="140" height="34" rx="5"/><rect x="20" y="130" width="140" height="34" rx="5"/>
+    <rect x="20" y="174" width="140" height="34" rx="5"/><rect x="20" y="218" width="140" height="34" rx="5"/>
+    <rect x="20" y="262" width="140" height="34" rx="5"/>
+    <!-- main row -->
+    <rect x="200" y="150" width="130" height="130" rx="6"/>
+    <rect x="370" y="150" width="130" height="130" rx="6"/>
+    <rect x="540" y="150" width="140" height="130" rx="6" stroke="#2f80d1" stroke-width="2"/>
+    <rect x="720" y="150" width="130" height="130" rx="6"/>
+    <rect x="890" y="150" width="170" height="130" rx="6" stroke="#2f80d1" stroke-width="2"/>
+    <!-- partitions inside streams -->
+    <line x1="740" y1="222" x2="830" y2="222"/><line x1="740" y1="236" x2="830" y2="236"/><line x1="740" y1="250" x2="830" y2="250"/>
+    <!-- lower row -->
+    <rect x="20" y="390" width="140" height="100" rx="6" stroke-dasharray="4 3"/>
+    <rect x="200" y="390" width="130" height="100" rx="6"/>
+    <rect x="370" y="390" width="130" height="60" rx="6" stroke-dasharray="4 3"/>
+    <rect x="540" y="390" width="140" height="60" rx="6"/>
+    <rect x="720" y="390" width="130" height="100" rx="6"/>
+    <rect x="890" y="390" width="170" height="110" rx="6" stroke="#2f80d1" stroke-width="2.5"/>
+    <!-- AI -->
+    <rect x="540" y="30" width="140" height="54" rx="6"/>
+  </g>
+  <g fill="currentColor" text-anchor="middle">
+    <text x="90" y="108">Passenger web/app</text><text x="90" y="152">Travel agent</text>
+    <text x="90" y="196">Counter clerk</text><text x="90" y="240">TTE handheld</text><text x="90" y="284">Ops console</text>
+    <text x="265" y="178" font-weight="600">Edge gateway</text>
+    <text x="265" y="202" font-size="11">TLS · rate limits</text><text x="265" y="218" font-size="11">bot score · kill</text><text x="265" y="234" font-size="11">switches</text>
+    <text x="435" y="178" font-weight="600">Waiting room</text>
+    <text x="435" y="202" font-size="11">Redis sorted set</text><text x="435" y="218" font-size="11">shuffle at opening</text><text x="435" y="234" font-size="11">admission token</text>
+    <text x="610" y="178" font-weight="600">Booking API</text>
+    <text x="610" y="202" font-size="11">FastAPI · authz</text><text x="610" y="218" font-size="11">validation</text><text x="610" y="234" font-size="11">idempotency keys</text>
+    <text x="785" y="178" font-weight="600">Redis Streams</text>
+    <text x="785" y="198" font-size="11">p = hash(run, class)</text>
+    <text x="785" y="268" font-size="10.5">p0 … p63</text>
+    <text x="975" y="178" font-weight="600">Allocator workers</text>
+    <text x="975" y="202" font-size="11">1 writer per partition</text><text x="975" y="218" font-size="11">in-memory berth maps</text><text x="975" y="234" font-size="11">micro-batched commits</text><text x="975" y="250" font-size="11">lease + fencing epoch</text>
+    <text x="90" y="420" font-weight="600">Observability</text>
+    <text x="90" y="442" font-size="11">Prometheus · Grafana</text><text x="90" y="458" font-size="11">OpenTelemetry · logs</text><text x="90" y="474" font-size="11">all services export</text>
+    <text x="265" y="420" font-weight="600">Control plane</text>
+    <text x="265" y="442" font-size="11">ctl tables + pub/sub</text><text x="265" y="458" font-size="11">two-person approval</text><text x="265" y="474" font-size="11">versioned config</text>
+    <text x="435" y="416" font-weight="600">Payment gateway</text><text x="435" y="434" font-size="11">external (mock)</text>
+    <text x="610" y="416" font-weight="600">Payment service</text><text x="610" y="434" font-size="11">webhooks · saga</text>
+    <text x="785" y="420" font-weight="600">Jobs (arq)</text>
+    <text x="785" y="442" font-size="11">charts · hold sweeps</text><text x="785" y="458" font-size="11">outbox relay · refunds</text><text x="785" y="474" font-size="11">audit hash chain</text>
+    <text x="975" y="420" font-weight="700" fill="#2f80d1">PostgreSQL 17</text>
+    <text x="975" y="442" font-size="11">source of truth</text><text x="975" y="458" font-size="11">exclusion constraint</text><text x="975" y="474" font-size="11">outbox · audit · pgvector</text>
+    <text x="610" y="54" font-weight="600">AI assistant</text><text x="610" y="72" font-size="11">Claude · tool calls</text>
+  </g>
+  <!-- edges -->
+  <g fill="none" stroke="currentColor" stroke-width="1.3">
+    <path d="M160 191 L198 205" marker-end="url(#ah)"/>
+    <path d="M330 215 L368 215" stroke="#2f80d1" stroke-width="2" marker-end="url(#ahb)"/>
+    <path d="M500 215 L538 215" stroke="#2f80d1" stroke-width="2" marker-end="url(#ahb)"/>
+    <path d="M680 215 L718 215" stroke="#2f80d1" stroke-width="2" marker-end="url(#ahb)"/>
+    <path d="M850 215 L888 215" stroke="#2f80d1" stroke-width="2" marker-end="url(#ahb)"/>
+    <path d="M975 280 L975 388" stroke="#2f80d1" stroke-width="2" marker-end="url(#ahb)"/>
+    <!-- results back -->
+    <path d="M1000 150 L1000 118 L660 118 L660 148" stroke-dasharray="5 4" marker-end="url(#ah)"/>
+    <!-- AI to API -->
+    <path d="M580 84 L580 148" marker-end="url(#ah)"/>
+    <!-- payment -->
+    <path d="M500 420 L538 420" marker-end="url(#ah)"/>
+    <path d="M680 410 L760 410 L760 286" marker-end="url(#ah)"/>
+    <path d="M680 440 L700 440 L700 512 L940 512 L940 502" marker-end="url(#ah)"/>
+    <!-- jobs -->
+    <path d="M810 390 L810 286" marker-end="url(#ah)"/>
+    <path d="M850 450 L888 450" marker-end="url(#ah)"/>
+    <!-- control plane -->
+    <path d="M265 390 L265 284" stroke-dasharray="5 4" marker-end="url(#ah)"/>
+    <path d="M300 390 L410 286" stroke-dasharray="5 4" marker-end="url(#ah)"/>
+  </g>
+  <g fill="currentColor" font-size="10.5">
+    <text x="349" y="208" text-anchor="middle">enter</text>
+    <text x="519" y="208" text-anchor="middle">token</text>
+    <text x="699" y="208" text-anchor="middle">cmd</text>
+    <text x="869" y="208" text-anchor="middle">batch</text>
+    <text x="984" y="340">fence → write → commit</text>
+    <text x="830" y="112" text-anchor="middle">result via pub/sub → WebSocket / poll</text>
+    <text x="588" y="122">delegated token</text>
+    <text x="519" y="412" text-anchor="middle">signed</text>
+    <text x="766" y="356">CONFIRM</text>
+    <text x="816" y="372">SWEEP · CHART</text>
+    <text x="820" y="527" text-anchor="middle">payments, refunds (writes)</text>
+    <text x="272" y="340">limits, kill switches</text>
+    <text x="346" y="320">admission rate</text>
+    <text x="160" y="186" text-anchor="end">HTTPS</text>
+  </g>
+</svg>
+</div>
+<figcaption>The blue path is the only way seat inventory changes. Dashed arrows are configuration pushed live or results returned asynchronously. Every service exports metrics and traces to observability.</figcaption>
+</figure>
+
+<div class="tablewrap"><table>
+  <thead><tr><th>Component</th><th>Responsibility</th><th>State it owns</th></tr></thead>
+  <tbody>
+    <tr><td>Edge gateway</td><td>TLS, per-user/IP/device/ASN rate limits, bot scoring, kill switches at the door</td><td>Redis counters</td></tr>
+    <tr><td>Waiting room</td><td>Queue before protected windows; random order for early arrivals; admission tokens bound to user, device, train and quota</td><td>Redis sorted sets, used-token set</td></tr>
+    <tr><td>Booking API</td><td>Authentication, permission and scope checks, validation, booking-window rules, idempotency, routing commands to partitions</td><td>Idempotency keys, payments, refund requests</td></tr>
+    <tr><td>Redis Streams</td><td>Ordered, durable command log per partition (<code>crc32(run_id:class) % 64</code>)</td><td>Pending commands, consumer offsets</td></tr>
+    <tr><td>Allocator workers</td><td>Decide berths, RAC, WL; expire holds; promote waitlists; prepare charts. The only writers of inventory tables</td><td>In-memory berth bitmaps (rebuilt from the DB)</td></tr>
+    <tr><td>PostgreSQL 17</td><td>Source of truth; enforces the no-overlap invariant; outbox; audit</td><td>Everything durable</td></tr>
+    <tr><td>Payment service</td><td>Create orders, verify signed webhooks, drive the hold → confirm saga</td><td>payments, webhook events</td></tr>
+    <tr><td>Jobs (arq)</td><td>Chart triggers, hold sweeps, outbox relay, refunds, partition creation, audit hash chain, reconciliation</td><td>charts, refunds status</td></tr>
+    <tr><td>Control plane</td><td>Proposals, approvals and live application of operational controls</td><td>ctl tables, config versions</td></tr>
+    <tr><td>AI assistant</td><td>Conversational search, alternatives, rule explanations, holds after confirmation</td><td>agent sessions and tool calls</td></tr>
+  </tbody>
+</table></div>
+
+<!-- 3 -->
+<h2 id="inventory"><span class="sec-no">3</span>Inventory model</h2>
+<p>A berth isn't sold for "the train". It is sold for <strong>legs</strong> of the route. Stops are numbered from 0; leg <em>k</em> runs from stop <em>k</em> to stop <em>k+1</em>. A journey from stop <em>i</em> to stop <em>j</em> occupies the range <code>[i, j)</code>, so one berth can carry one passenger from Delhi to Prayagraj and another from Prayagraj to Howrah.</p>
+
+<figure>
+<div class="diagram">
+<svg viewBox="0 0 1000 300" role="img" aria-label="Segment model on demo train 90001 with stops NDLS, CNB, PRYJ, DDU, PNBE, HWH. Berth S1-12 carries two bookings on adjacent legs, both allowed. Berth S1-14 has a booking from CNB to PNBE; a new request from DDU to HWH overlaps on the DDU to PNBE leg and is rejected. Berth S1-7 holds two RAC passengers, each on half of the berth." font-family="IBM Plex Sans, system-ui, sans-serif" font-size="12">
+  <g fill="currentColor" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="12">
+    <text x="190" y="30">NDLS</text><text x="340" y="30">CNB</text><text x="490" y="30">PRYJ</text><text x="640" y="30">DDU</text><text x="790" y="30">PNBE</text><text x="940" y="30">HWH</text>
+    <text x="190" y="48" font-size="10.5">stop 0</text><text x="340" y="48" font-size="10.5">1</text><text x="490" y="48" font-size="10.5">2</text><text x="640" y="48" font-size="10.5">3</text><text x="790" y="48" font-size="10.5">4</text><text x="940" y="48" font-size="10.5">5</text>
+  </g>
+  <g stroke="currentColor" stroke-width="1" stroke-dasharray="2 4" opacity=".45">
+    <line x1="190" y1="56" x2="190" y2="290"/><line x1="340" y1="56" x2="340" y2="290"/><line x1="490" y1="56" x2="490" y2="290"/>
+    <line x1="640" y1="56" x2="640" y2="290"/><line x1="790" y1="56" x2="790" y2="290"/><line x1="940" y1="56" x2="940" y2="290"/>
+  </g>
+  <g fill="currentColor" font-weight="600">
+    <text x="20" y="96">S1-12 · LB</text><text x="20" y="166">S1-14 · UB</text><text x="20" y="236">S1-7 · SL (RAC)</text>
+  </g>
+  <!-- S1-12 -->
+  <rect x="192" y="78" width="296" height="28" rx="4" fill="#2f80d1" opacity=".85"/>
+  <rect x="492" y="78" width="446" height="28" rx="4" fill="#2f80d1" opacity=".55"/>
+  <g fill="#ffffff" font-size="11.5"><text x="204" y="97">A  [0,2)  NDLS→PRYJ</text><text x="504" y="97">B  [2,5)  PRYJ→HWH</text></g>
+  <text x="944" y="120" fill="#2f9a5a" font-size="11" text-anchor="end">both allowed: [0,2) and [2,5) do not overlap</text>
+  <!-- S1-15 -->
+  <rect x="342" y="148" width="446" height="28" rx="4" fill="#2f80d1" opacity=".85"/>
+  <text x="354" y="167" fill="#ffffff" font-size="11.5">C  [1,4)  CNB→PNBE</text>
+  <rect x="642" y="182" width="296" height="22" rx="4" fill="none" stroke="#d9483b" stroke-width="1.6" stroke-dasharray="5 3"/>
+  <text x="654" y="197" fill="#d9483b" font-size="11.5">D  [3,5) rejected: shares leg 3</text>
+  <!-- S1-7 RAC -->
+  <rect x="342" y="218" width="446" height="20" rx="4" fill="#2f80d1" opacity=".7"/>
+  <rect x="342" y="242" width="446" height="20" rx="4" fill="#2f80d1" opacity=".45"/>
+  <g fill="#ffffff" font-size="11"><text x="354" y="232">RAC 1 · slot [0,1) · legs [1,4)</text><text x="354" y="256">RAC 2 · slot [1,2) · legs [1,4)</text></g>
+  <text x="944" y="282" fill="currentColor" font-size="11" text-anchor="end">a full-berth booking uses slot [0,2) and would overlap both halves</text>
+</svg>
+</div>
+<figcaption>Three berths in coach S1 of demo train 90001. A booking conflicts with another only if it is on the same berth, overlaps in RAC slot, and overlaps in legs.</figcaption>
+</figure>
+
+<p>This rule is enforced by the database itself:</p>
+<pre class="code">CONSTRAINT no_double_booking EXCLUDE USING gist (
+  run_date WITH =, run_coach_id WITH =, berth_no WITH =,
+  slot WITH &amp;&amp;, segments WITH &amp;&amp;
+) WHERE (status IN ('HELD','CONFIRMED','BLOCKED'))</pre>
+<ul>
+  <li><strong>Rows exist only for sold seats.</strong> Empty berths come from the coach layout, so the table grows with tickets sold, not with every berth on every train every day.</li>
+  <li><strong>Freeing a seat is a status change</strong> (to RELEASED or CANCELLED), never a delete. The history stays, and the constraint ignores ended rows.</li>
+  <li><strong>Quotas are counted per leg.</strong> The allocator keeps, for each quota, how many seats are used on every leg. A request fits if every leg it covers has room.</li>
+</ul>
+<div class="note blue"><p><strong>Hard vs soft guarantees.</strong> The database guarantees that no berth is double-booked, whatever the code does. Quota limits, RAC counts and passenger-to-seat consistency are enforced by the allocator and re-checked every minute by reconciliation queries (section 10).</p></div>
+
+<!-- 4 -->
+<h2 id="hotpath"><span class="sec-no">4</span>Booking hot path</h2>
+<p>What happens when a passenger books a Tatkal ticket at 10:00:</p>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant U as Passenger
+  participant W as Waiting room
+  participant A as Booking API
+  participant S as Stream partition p
+  participant L as Allocator (owner of p)
+  participant D as PostgreSQL
+  U->>W: join queue (09:50–10:00)
+  Note over W: at 10:00 early arrivals get random positions
+  W-->>U: admission token (10 min, bound to user, device, train, quota)
+  U->>A: POST /bookings/holds + token + Idempotency-Key
+  A->>A: authz, validation, window, KYC, monthly cap
+  A->>S: XADD HOLD command (p = hash(run, class))
+  S->>L: XREADGROUP (batch of up to 64)
+  L->>L: decide berths in memory (CNF / RAC / WL / REGRET)
+  L->>D: BEGIN · fence lease · INSERT allocation HELD · outbox · COMMIT
+  L-->>A: result via pub/sub
+  A-->>U: PNR, statuses, hold expiry
+</pre>
+<figcaption>Steps 8–9 are the only place inventory changes. A user who times out at step 11 polls with the same Idempotency-Key and gets the same booking, never a second one.</figcaption>
+</figure>
+
+<h3>Why a waiting room</h3>
+<p>Without one, 100,000 requests arrive in the first second and the fastest client wins, which is usually a bot. The waiting room changes two things:</p>
+<ul>
+  <li><strong>Fairness:</strong> everyone who joins before opening time is shuffled into a random order at opening. Arriving at 09:59:59.999 gives no edge over arriving at 09:55.</li>
+  <li><strong>Stability:</strong> people are let through at a configured rate (<code>admit_per_second</code>) that the allocators can serve, so the system runs at a steady load instead of collapsing under a spike.</li>
+</ul>
+
+<h3>Why one writer per train and class</h3>
+<p>Every request for a given train run and class lands on the same stream partition and is decided by one process, in arrival order. That process keeps the berth map in memory, so most decisions take microseconds. Once a class is full and its waitlist limit is reached, further requests get a "regret" answer <strong>from memory, with no database write</strong>. That is why the hottest train is affordable: database writes per train-class are bounded by its seat count plus its waitlist limit, a few hundred rows.</p>
+
+<!-- 5 -->
+<h2 id="concurrency"><span class="sec-no">5</span>Concurrency &amp; consistency</h2>
+<h3>Options considered</h3>
+<div class="tablewrap"><table>
+  <thead><tr><th>Approach</th><th>How it works</th><th>Under a 10:00 spike</th><th>Verdict</th></tr></thead>
+  <tbody>
+    <tr><td>Pessimistic row locks</td><td><code>SELECT … FOR UPDATE</code> on berth rows</td><td>Lock queues on the last few berths, deadlocks, exhausted connection pools; needs a row per berth per day</td><td><span class="pill bad">rejected</span></td></tr>
+    <tr><td>Optimistic insert + retry</td><td>Insert, rely on the constraint, retry on conflict</td><td>Correct, but most attempts on a hot train fail and retry, creating a retry storm</td><td><span class="pill warn">backstop only</span></td></tr>
+    <tr><td>Redis as inventory</td><td>Lua scripts decide seats in Redis</td><td>Very fast, but Redis becomes the source of truth and can lose up to a second of writes on a crash</td><td><span class="pill bad">rejected</span></td></tr>
+    <tr class="chosen"><td><strong>Single writer per partition + DB constraint</strong></td><td>Ordered stream per (run, class); one allocator decides; PostgreSQL enforces no overlap</td><td>No lock contention, strict ordering, cheap "no" answers; cost is more moving parts and a per-partition throughput ceiling</td><td><span class="pill blue">chosen</span></td></tr>
+  </tbody>
+</table></div>
+
+<h3>Keeping one writer, even when things fail</h3>
+<ul>
+  <li><strong>Leases with fencing.</strong> An allocator owns a partition through a Redis lease and a database epoch number. Every transaction starts by calling a database function that locks the partition's lease row and checks the epoch. A worker that froze, lost its lease and woke up holds an old epoch, so its write is rejected (test T22 shows the stale write rejected and the current owner's write landing).</li>
+  <li><strong>The partition count never changes live.</strong> If two processes disagreed about the number of partitions, the same train could be routed to two allocators. So the count is read once at start-up, the database refuses a live change, and changing it is a planned offline rebalance.</li>
+  <li><strong>Memory follows the database.</strong> The allocator changes its in-memory state only after the database commit succeeds. On restart, a new owner rebuilds state from the database and takes over unacknowledged messages.</li>
+  <li><strong>Micro-batches that see each other.</strong> Up to 64 commands share one transaction (one disk flush). Each decision is made against a working copy that already includes the earlier decisions in the batch, so two requests for the last seat can't both win. Each command runs in its own savepoint, so one bad command is undone without cancelling the others, and failed commands are re-queued rather than dropped.</li>
+  <li><strong>Conflict = cache drift.</strong> If the database ever rejects an allocation (SQLSTATE 23P01), the allocator's memory was wrong. It reloads the partition, retries once, and raises a metric that should always be zero.</li>
+</ul>
+
+<h3>Race scenarios</h3>
+<div class="tablewrap"><table>
+  <thead><tr><th>Scenario</th><th>What happens</th></tr></thead>
+  <tbody>
+    <tr><td>1,000 people want the last berth</td><td>Same partition, strict order: first gets it, others get RAC, WL or regret</td></tr>
+    <tr><td>Two requests for the last seat land in the same batch</td><td>The second decision sees the first one, so there is no conflict and no overbooked quota</td></tr>
+    <tr><td>Two allocators believe they own a partition</td><td>Fencing aborts the stale one; even without fencing, the constraint blocks a double booking</td></tr>
+    <tr><td>Allocator crashes before commit</td><td>Transaction rolls back; message redelivered; idempotency gives the same result</td></tr>
+    <tr><td>Crash after commit, before acknowledging</td><td>Redelivered command finds its stored result; a unique key on the booking makes a second PNR impossible</td></tr>
+    <tr><td>Client retries after a timeout</td><td>Same Idempotency-Key returns the same booking; a different body with the same key is rejected</td></tr>
+    <tr><td>Payment captured seconds before the hold expires</td><td>Expiry checks the payment table first and confirms instead of releasing; an authorised-but-not-captured payment gets a 60-second grace</td></tr>
+    <tr><td>One user holds seats on several trains to beat the monthly cap</td><td>A single atomic counter per user and month; 40 simultaneous attempts against a cap of 24 grant exactly 24 (test T33)</td></tr>
+    <tr><td>Two refunds for one payment at once</td><td>The refund trigger locks the payment row; the second fails if the total would exceed the payment (test T6)</td></tr>
+    <tr><td>Redis loses its last second of commands</td><td>Those commands never reached the database; the API sees them still pending and re-sends them with the same key</td></tr>
+  </tbody>
+</table></div>
+
+<h3>Consistency model</h3>
+<p><strong>Allocations are strongly consistent</strong> (PostgreSQL, one writer per partition). <strong>Availability counts are eventually consistent</strong>: each allocator publishes per-leg free counts to Redis after every commit, and search reads them with a "as of hh:mm:ss" label, at most 2 seconds old. The hold result is always the authoritative answer.</p>
+
+<!-- 6 -->
+<h2 id="workflows"><span class="sec-no">6</span>Other workflows</h2>
+
+<h3>Hold and payment lifecycle</h3>
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> HELD: allocator holds seats (10 min)
+  HELD --> BOOKED: payment captured in time
+  HELD --> EXPIRED: no payment, hold timer fires
+  HELD --> PAYMENT_FAILED: gateway reports failure
+  EXPIRED --> BOOKED: late payment, re-allocation succeeds
+  EXPIRED --> REFUNDED: late payment, no seats left
+  BOOKED --> PARTIALLY_CANCELLED: some passengers cancel
+  BOOKED --> CANCELLED: all passengers cancel
+  PARTIALLY_CANCELLED --> CANCELLED
+</pre>
+<figcaption>Checkout must finish 30 seconds before the hold expires, measured from the hold, not from when the user opened payment. When the hold timer fires, the allocator checks the payment first. A reconciliation check balances every paid booking (paid minus refunded must equal the fare kept) and pages on-call if it doesn't.</figcaption>
+</figure>
+
+<div class="two">
+  <div>
+    <h4>Cancellation and waitlist promotion</h4>
+    <ol class="steps">
+      <li>Cancel request goes to the train-class partition like any other change.</li>
+      <li>Allocator ends the passenger's allocation and computes the charge from the rule table (larger of flat fee or percentage).</li>
+      <li>In the same transaction it promotes RAC to confirmed, then WL to RAC, in queue order, and repeats until nothing more fits. Only paid bookings are eligible, and a passenger skipped too often stops shorter journeys jumping ahead.</li>
+      <li>Outbox events trigger the refund job and notifications.</li>
+    </ol>
+  </div>
+  <div>
+    <h4>Chart preparation</h4>
+    <ol class="steps">
+      <li>Scheduler fires at the run's first-chart time, records one pending row per class, and sends PREPARE_CHART to each class partition.</li>
+      <li>Each allocator settles open holds (paid ones confirmed, the rest released) and releases unsold Tatkal, Ladies and Senior seats to General, leg by leg.</li>
+      <li>Final promotion runs; remaining e-ticket waitlist passengers are dropped and refunded; the class is marked done.</li>
+      <li>Only when every class is done does the run move to CHART_1. A stuck class raises an alert instead of leaving a half-prepared chart.</li>
+    </ol>
+  </div>
+  <div>
+    <h4>Search and availability</h4>
+    <ol class="steps">
+      <li>Station names are resolved with trigram matching and aliases (Allahabad → PRYJ).</li>
+      <li>Trains come from the timetable tables (cached).</li>
+      <li>Free seats for a journey = the minimum free count across its legs, read from Redis.</li>
+      <li>Response carries the "as of" timestamp.</li>
+    </ol>
+  </div>
+  <div>
+    <h4>Operational control change</h4>
+    <ol class="steps">
+      <li>Operator (or the ops agent) proposes, for example, "raise Tatkal admission to 4,000/s". The database sets the risk level itself; the requester can't choose it.</li>
+      <li>High-risk or agent-proposed changes wait for a different person who holds approval rights.</li>
+      <li>Only the jobs service can apply it, in one transaction with a history row and a new version number.</li>
+      <li>Pub/sub tells every process to reload; processes also poll the version every 5 s.</li>
+    </ol>
+  </div>
+</div>
+
+<!-- 7 -->
+<h2 id="controls"><span class="sec-no">7</span>Real-time controls</h2>
+<p>Peak days need people to steer the system as it runs. Each control below changes behaviour within about a second, without a restart.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Control</th><th>Use it when</th><th>Risk</th></tr></thead>
+  <tbody>
+    <tr><td>Waiting-room admission rate</td><td>Queue is long but allocators are idle, or allocators are lagging</td><td><span class="pill ok">low</span></td></tr>
+    <tr><td>Rate limits per user, IP, device, network (ASN)</td><td>A bot network is hammering the API</td><td><span class="pill ok">low</span></td></tr>
+    <tr><td>Throttle a subject (temporary deny-list)</td><td>One device or network is clearly abusive</td><td><span class="pill ok">low</span></td></tr>
+    <tr><td>Feature flags (AI assistant, split journeys, ops agent)</td><td>Roll features out or back</td><td><span class="pill ok">low</span></td></tr>
+    <tr><td>Open, close or release a quota for a run</td><td>Operational changes to a train</td><td><span class="pill warn">high</span></td></tr>
+    <tr><td>KYC-only window, travel-agent blackout</td><td>Rule changes or abuse at opening</td><td><span class="pill warn">high</span></td></tr>
+    <tr><td>Hold duration, monthly limits, late-payment policy</td><td>Tuning the payment flow</td><td><span class="pill warn">high</span></td></tr>
+    <tr><td>Kill switch on: all booking, a train, a run, a quota, a channel, the payment gateway, the AI</td><td>Incidents. Stopping sales is the safe direction, so one supervisor can do it</td><td><span class="pill ok">low</span></td></tr>
+    <tr><td>Kill switch off</td><td>Restarting sales after an incident</td><td><span class="pill warn">high</span></td></tr>
+  </tbody>
+</table></div>
+<p>The database enforces the whole lifecycle, not just the console. A change starts as a proposal, its risk is worked out from the action and the setting it touches, high-risk or agent-proposed changes need a different person with approval rights, and only the jobs service can apply it (tests T17–T19, T35–T37).</p>
+
+<!-- 8 -->
+<h2 id="actors"><span class="sec-no">8</span>Actors &amp; RBAC</h2>
+<p>Thirteen human roles and five machine identities. Full permission matrix and enforcement details are in the implementation spec.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Group</th><th>Roles</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Public</td><td>Guest, Passenger</td><td>Passenger books own tickets; KYC needed for Tatkal</td></tr>
+    <tr><td>Partner</td><td>Travel Agent (licensed human reseller)</td><td>MFA; blocked in opening windows; monthly PNR cap</td></tr>
+    <tr><td>Station &amp; train</td><td>Counter Clerk (one station), TTE (one train run)</td><td>Scoped grants; TTE grant expires after duty</td></tr>
+    <tr><td>Back office</td><td>Support Officer, Refund Approver, Inventory &amp; Schedule Manager</td><td>Requester and approver must differ</td></tr>
+    <tr><td>Operations</td><td>Ops Operator, Ops Supervisor</td><td>Supervisor approves high-risk changes</td></tr>
+    <tr><td>Governance</td><td>Security Admin, Auditor, Super Admin (break-glass only)</td><td>Two admins for every grant that needs approval</td></tr>
+    <tr><td>Machines</td><td>Allocator, Payment gateway, AI Assistant, Ops Agent, Bot Simulator</td><td>mTLS; bot simulator can never be enabled in production</td></tr>
+  </tbody>
+</table></div>
+<p>Two different things are called "agent" in this domain. The reports always say <strong>Travel Agent</strong> for the human reseller and <strong>AI Assistant</strong> or <strong>Ops Agent</strong> for software.</p>
+<p><strong>Defence in depth:</strong> permissions are checked in the API, role rules are enforced by database triggers and constraints, and each service connects with a database role that can only touch its own tables. The API's role cannot write seat allocations at all; the AI service's role cannot read bookings (tests T13, T14).</p>
+
+<!-- 9 -->
+<h2 id="data"><span class="sec-no">9</span>Data design</h2>
+<div class="tablewrap"><table>
+  <thead><tr><th>Schema</th><th>Holds</th><th>Write pattern</th></tr></thead>
+  <tbody>
+    <tr><td><code>iam</code></td><td>users, credentials, MFA, sessions, roles, permissions, grants, machine clients, AI delegations</td><td>low volume, API</td></tr>
+    <tr><td><code>ref</code></td><td>stations, trains, stops, classes, coach layouts, quotas, fares, cancellation rules</td><td>rare, versioned by date</td></tr>
+    <tr><td><code>inv</code></td><td>train runs, coaches, quota earmarks, <strong>seat allocations</strong>, bookings, passengers, waitlists, payments, refunds, leases, outbox</td><td>high volume, allocator only (inventory)</td></tr>
+    <tr><td><code>ctl</code></td><td>config, booking windows, chart rules, rate limits, admission, flags, kill switches, control actions</td><td>low volume, approved changes</td></tr>
+    <tr><td><code>audit</code></td><td>hash-chained audit log, security events</td><td>append-only</td></tr>
+    <tr><td><code>ai</code></td><td>assistant sessions, tool calls, knowledge-base chunks with embeddings</td><td>AI service</td></tr>
+  </tbody>
+</table></div>
+<ul>
+  <li><strong>Monthly partitions</strong> on journey date for bookings, passengers, allocations and waitlists, created four months ahead. There is no catch-all partition, so a missing month fails loudly. Payment records point at these tables, which stops a month being detached, so closed months are archived by copying and then deleting.</li>
+  <li><strong>Why PostgreSQL 17:</strong> version 16 refuses exclusion constraints on partitioned tables. That was reproduced during validation, and it is why the stack moved from 16 to 17.</li>
+  <li><strong>Global PNR lookup:</strong> a small unpartitioned index table maps PNR to (journey date, booking), because a uniqueness rule on a partitioned table must include the partition key.</li>
+  <li><strong>Transactional outbox:</strong> every state change writes its event in the same transaction; a relay publishes events afterwards, so events are never lost or invented.</li>
+</ul>
+
+<!-- 10 -->
+<h2 id="observability"><span class="sec-no">10</span>Validation, errors &amp; metrics</h2>
+<h3>Three layers of validation</h3>
+<ol class="steps">
+  <li><strong>API boundary:</strong> strict Pydantic models reject unknown fields, wrong formats (station codes, train numbers), out-of-range ages, and too many passengers; then context checks (route order, booking window, quota eligibility, KYC, monthly cap).</li>
+  <li><strong>Between services:</strong> every command and event is a versioned Pydantic model; consumers accept the current and previous version; anything else goes to a dead-letter stream.</li>
+  <li><strong>Database:</strong> check constraints, foreign keys, the exclusion constraint, and triggers for role rules, refund limits and the append-only audit log.</li>
+</ol>
+
+<h3>Errors</h3>
+<p>All errors use the standard problem-details JSON format with a stable code (for example <code>HOLD_EXPIRED</code>, <code>ADMISSION_REQUIRED</code>, <code>REGRET_WL_FULL</code>, <code>IDEMPOTENCY_CONFLICT</code>) and a trace id. The most important client rule: on <code>ALLOCATOR_TIMEOUT</code>, <strong>poll with the same Idempotency-Key</strong>; never resubmit with a new key.</p>
+
+<h3>What is measured</h3>
+<div class="tablewrap"><table>
+  <thead><tr><th>Signal</th><th>Metric</th><th>Alert</th></tr></thead>
+  <tbody>
+    <tr><td>Oversell</td><td>invariant I1: overlapping active allocations</td><td>&gt; 0 pages immediately</td></tr>
+    <tr><td>Cache drift</td><td>allocator database conflicts</td><td>any, sustained 5 min</td></tr>
+    <tr><td>Hot-train backlog</td><td>stream lag per partition, decision p99</td><td>lag &gt; 2,000 or p99 &gt; 1 s</td></tr>
+    <tr><td>Money mismatch</td><td>invariant I6: paid, no ticket, no refund</td><td>&gt; 0 pages</td></tr>
+    <tr><td>Queue experience</td><td>waiting-room depth and wait time</td><td>p95 wait &gt; 15 min</td></tr>
+    <tr><td>Payment health</td><td>success rate, late captures</td><td>success &lt; 85%</td></tr>
+    <tr><td>Event delivery</td><td>outbox lag</td><td>&gt; 30 s</td></tr>
+    <tr><td>Abuse</td><td>rate-limit hits, bot-score distribution</td><td>trend</td></tr>
+  </tbody>
+</table></div>
+<p>Nine reconciliation queries run every minute for trains leaving in the next two days, and nightly for the whole booking window, using the read-only metrics role:</p>
+<ul>
+  <li>I1: no overlapping bookings on a berth.</li>
+  <li>I2, I3: quota and RAC limits per leg.</li>
+  <li>I4: every confirmed or RAC passenger on a live booking has exactly one seat.</li>
+  <li>I5: no stale holds.</li>
+  <li>I6: money balances for every paid booking.</li>
+  <li>I7: outbox lag.</li>
+  <li>I8: every seat lies inside the passenger's journey.</li>
+  <li>I9: no payment stuck before capture.</li>
+</ul>
+<p>In testing, I4 correctly flagged the test passengers that had been inserted without going through the allocator. Every other check was zero.</p>
+
+<!-- 11 -->
+<h2 id="agents"><span class="sec-no">11</span>Agent workflows</h2>
+<h3>Booking assistant</h3>
+<p>A user writes: <em>"3A from Delhi to Patna on 5 December for two adults."</em></p>
+<ol class="steps">
+  <li>A small, fast model classifies the request as a booking task. Station names are resolved by trigram search (Delhi → NDLS, Patna → PNBE).</li>
+  <li>The assistant calls <code>search_trains</code> and <code>check_availability</code>. The requested option is WL 42.</li>
+  <li><code>suggest_alternatives</code>, which is ordinary tested Python, returns ranked options: another class on the same train, nearby dates, nearby stations, and split journeys with at least a 60-minute change.</li>
+  <li>The assistant explains the options with fares and the "as of" time.</li>
+  <li>The user taps Confirm on a card shown by the booking system in the user's own session. That creates a one-time token for exactly that option. The assistant can't create this token itself, so a manipulated model cannot book or cancel on its own. Only with it does <code>create_hold</code> work, and it still goes through the waiting room and limits like everyone else.</li>
+  <li>The user pays on the payment page. The assistant cannot pay.</li>
+</ol>
+<div class="two">
+  <div>
+    <h4>What the model does</h4>
+    <ul><li>Understands the request</li><li>Chooses which tools to call</li><li>Explains options and rules in plain language</li></ul>
+  </div>
+  <div>
+    <h4>What code does</h4>
+    <ul><li>Availability, fares, rules</li><li>Ranking of alternatives</li><li>Every permission check and limit</li></ul>
+  </div>
+</div>
+<p><strong>Guardrails:</strong></p>
+<ul>
+  <li>A short-lived token delegated by the user, with an allowlist of permissions: no payment, no admin, checked by the database.</li>
+  <li>Holds and cancellations need the user's confirmation token; the database refuses to record them as done without it.</li>
+  <li>Tool arguments are validated by the same models as the API.</li>
+  <li>At most 20 tool calls per session; every call is logged; there is a kill switch.</li>
+</ul>
+<p>Every request the assistant makes counts against that user's own limits, monthly cap and queue position. The assistant gets <strong>no priority path</strong>. If it could skip the queue it would become the very bot the system is designed to stop.</p>
+
+<h3>Ops agent</h3>
+<p>Watches metrics and proposes control changes with the evidence attached, for example raising the admission rate when the queue is long and allocators are idle. It can only propose. The database refuses to mark an agent's proposal as approved or applied without a human approver.</p>
+
+<!-- 12 -->
+<h2 id="vector"><span class="sec-no">12</span>Vector database</h2>
+<div class="tablewrap"><table>
+  <thead><tr><th>Question</th><th>Answer</th></tr></thead>
+  <tbody>
+    <tr><td>Does seat allocation need one?</td><td><strong>No.</strong> Seats, availability and fares are exact lookups. Similarity search would add nothing and could serve stale answers.</td></tr>
+    <tr><td>What needs it?</td><td>Answering rule and FAQ questions with citations (RAG), and the ops agent searching past incident notes.</td></tr>
+    <tr><td>Separate vector database?</td><td><strong>No: pgvector inside PostgreSQL.</strong> The corpus is thousands of chunks, not millions. One less system to run and secure, transactional updates, and keyword plus vector search in one query.</td></tr>
+    <tr><td>Station name typos?</td><td>Trigram search with an alias table, not vectors: exact, explainable and cheap.</td></tr>
+  </tbody>
+</table></div>
+<p><strong>Routing:</strong> a router sends each message to one of four paths. Bookings, availability, fares and PNR status go to the Booking API, never to retrieval. Station names go to trigram search. Rule and policy questions go to hybrid retrieval (keyword and vector results merged by rank), and Claude answers with citations. Anything else gets a polite refusal. If nothing relevant is found, the assistant says so and links the official rules page.</p>
+
+<!-- 13 -->
+<h2 id="stack"><span class="sec-no">13</span>Tech stack</h2>
+<p>All application code is Python. PostgreSQL and Redis are ready-made servers that the Python code talks to.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Need</th><th>Choice</th><th>Reason</th></tr></thead>
+  <tbody>
+    <tr><td>API, WebSockets</td><td>FastAPI, Uvicorn</td><td>Async, built-in validation and OpenAPI</td></tr>
+    <tr><td>Validation</td><td>Pydantic v2 (strict)</td><td>One model for API, messages and config</td></tr>
+    <tr><td>Database access</td><td>SQLAlchemy 2, asyncpg, Alembic</td><td>Async, precise error codes, migrations</td></tr>
+    <tr><td>Database</td><td>PostgreSQL 17 + btree_gist, pg_trgm, pgvector</td><td>Exclusion constraints on partitions, ranges, trigram, vectors</td></tr>
+    <tr><td>Queue, cache, waiting room</td><td>Redis 7 or Valkey 8 (redis-py)</td><td>Streams, sorted sets, pub/sub, leases in one component. Valkey is the BSD-licensed fork</td></tr>
+    <tr><td>Scheduled jobs</td><td>arq</td><td>Asyncio-native, Redis-backed</td></tr>
+    <tr><td>Auth</td><td>argon2-cffi, PyJWT, pyotp, webauthn</td><td>Standard, maintained libraries</td></tr>
+    <tr><td>Screens</td><td>Jinja2 + HTMX</td><td>Server-rendered Python; no JavaScript to write</td></tr>
+    <tr><td>AI</td><td>Anthropic SDK; Voyage or local sentence-transformers</td><td>Claude for conversation; embeddings for RAG (local option is free)</td></tr>
+    <tr><td>Observability</td><td>OpenTelemetry, prometheus-client, structlog</td><td>Metrics, traces, redacted logs</td></tr>
+    <tr><td>Testing</td><td>pytest, Hypothesis, testcontainers, Locust</td><td>Real databases and randomised tests for concurrency; load and bot simulation</td></tr>
+    <tr><td>Running it</td><td>Docker Compose</td><td>Whole system on one laptop</td></tr>
+  </tbody>
+</table></div>
+<p><strong>Cost:</strong> everything runs free on your own machine. You pay only if you turn on the AI features (Claude API, off by default), choose hosted embeddings over the free local model, or host a public demo.</p>
+
+<!-- 14 -->
+<h2 id="scale"><span class="sec-no">14</span>Scale &amp; failure</h2>
+<h3>Capacity reasoning (to be measured)</h3>
+<ul>
+  <li>A Sleeper class on a long train has about 576 berths; its Tatkal quota about 58 plus a waitlist limit of about 50. However many people ask, that class needs only about <strong>110 database writes</strong> at Tatkal opening. Everything after that is an in-memory "regret".</li>
+  <li>Total load is spread across 64 partitions (one per train-class hash). The waiting room admits no more than the allocators can serve; the admission rate is set from measured allocator throughput, not guessed.</li>
+  <li>Micro-batching turns many small writes into a few commits, so disk flushes, not Python, set the ceiling.</li>
+</ul>
+<div class="note"><p><strong>These are design estimates.</strong> The first implementation milestone is a Locust run at design load with reconciliation running, to replace them with measured numbers.</p></div>
+
+<h3>Failure modes</h3>
+<div class="tablewrap"><table>
+  <thead><tr><th>Failure</th><th>Effect</th><th>Mitigation</th></tr></thead>
+  <tbody>
+    <tr><td>Allocator process dies</td><td>Its partitions pause for a few seconds</td><td>Lease expires, another worker takes over, rebuilds from the database</td></tr>
+    <tr><td>Redis down</td><td>Booking stops (no queue, no stream)</td><td>Replica with Sentinel; no oversell possible because the database holds the truth</td></tr>
+    <tr><td>PostgreSQL primary fails</td><td>Writes stop until failover</td><td>Synchronous standby; allocators retry with the same idempotency keys</td></tr>
+    <tr><td>Payment gateway slow</td><td>Holds expire</td><td>Circuit breaker, gateway kill switch, automatic late-payment handling</td></tr>
+    <tr><td>One train much hotter than expected</td><td>Its partition lags</td><td>Lower that train's admission rate; batching; alerts on lag</td></tr>
+  </tbody>
+</table></div>
+
+<!-- 15 -->
+<h2 id="security"><span class="sec-no">15</span>Security</h2>
+<ul>
+  <li><strong>Passwords</strong> hashed with argon2id (the database rejects anything else). <strong>MFA</strong> required for every staff and partner role.</li>
+  <li><strong>Tokens:</strong> 10-minute access tokens checked against a revoked-sessions list on every request, so logouts and role changes take effect immediately. Refresh tokens rotate on every use, and reusing an old one revokes the whole login (theft detection).</li>
+  <li><strong>Role grants can't be edited.</strong> A grant can only be revoked or shortened, never moved to another person or restored. Whoever grants or approves must hold that right. The review found the first version allowed edits that could turn a passenger into an admin.</li>
+  <li><strong>Least privilege</strong> at three levels: API permission checks, database triggers and constraints, and per-service database roles.</li>
+  <li><strong>Break-glass</strong> needs a session flag, membership of a special database role, and a non-superuser session. Every use records itself, and the emergency admin grant expires within an hour. The first version relied on the flag alone, which any service could set.</li>
+  <li><strong>Money:</strong> a refund leaves only with an approver who holds refund rights, or as a rule-based system refund that only the jobs service can create. The total refunded can never exceed what was paid, even when two refunds run at once.</li>
+  <li><strong>Audit log</strong> is append-only (the database blocks updates and deletes) and hash-chained by a single writer.</li>
+  <li><strong>Privacy:</strong> no Aadhaar numbers stored (only a hash of the KYC provider's reference); logs mask names, phones and emails.</li>
+  <li><strong>Webhooks</strong> are signed and time-limited. Only valid ones are deduplicated, so a forged event with a guessed id can't block the real one.</li>
+</ul>
+
+<!-- 16 -->
+<h2 id="future"><span class="sec-no">16</span>Gaps &amp; future enhancements</h2>
+<h3>Known gaps</h3>
+<ul>
+  <li>Some rule values conflict between public sources (KYC-only window, chart edge cases, monthly caps). Verify against current Railway Board circulars before any public demo.</li>
+  <li>Remote-location and pooled waitlists, concessions, infants without a berth and station-level charts are not modelled yet.</li>
+  <li>A single very hot train-class has a throughput ceiling (one writer). The waiting room manages it; it isn't removed.</li>
+  <li>The open timetable dataset is several years old, and fares are illustrative.</li>
+  <li>Payment records point at the monthly tables, so archiving is copy-then-delete until those tables are partitioned too.</li>
+  <li>The idempotency and outbox tables grow quickly and need time-based partitions before real traffic.</li>
+  <li>A database superuser can bypass every database rule. No service connects as superuser, and logs are kept off the database host.</li>
+</ul>
+
+<h3>Introducing bots for testing</h3>
+<p>Bots are added deliberately, in stages, and only in non-production environments (the database refuses to enable the bot-simulator identity in production).</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Stage</th><th>Bot personas (Locust)</th><th>What it proves</th></tr></thead>
+  <tbody>
+    <tr><td>1 · Load</td><td>Normal passengers at realistic think times</td><td>Throughput and latency at design load; real numbers for section 14</td></tr>
+    <tr><td>2 · Pressure</td><td>Refreshers hammering availability; impatient users retrying</td><td>Rate limits, caching, idempotency under retries</td></tr>
+    <tr><td>3 · Adversarial</td><td>Multi-account scalpers, headless browsers firing at 09:59:59.9, shared devices and networks</td><td><strong>Fairness metric:</strong> share of seats won by bots vs their share of traffic. Target: no better than random</td></tr>
+    <tr><td>4 · Chaos</td><td>Kill allocators mid-batch, restart Redis, slow the payment gateway</td><td>Invariants I1–I7 stay at zero through failures</td></tr>
+    <tr><td>5 · Learning</td><td>Recorded bot traffic</td><td>Train an ML bot score; let the ops agent propose admission and throttle changes</td></tr>
+  </tbody>
+</table></div>
+
+<h3>Later improvements</h3>
+<ul>
+  <li>Measured auto-tuning of admission rates (ops agent proposes, humans approve).</li>
+  <li>Waitlist-confirmation prediction from historical promotion data.</li>
+  <li>Kafka/Redpanda if command-log replay or throughput outgrows Redis Streams.</li>
+  <li>Seat-map selection, Hindi and regional languages, accessibility review.</li>
+  <li>Read replicas for search and vector queries; multi-region only if ever needed.</li>
+</ul>
+
+<!-- 17 -->
+<h2 id="validation"><span class="sec-no">17</span>How this was validated</h2>
+<p>The schema, database roles and seeds were run on PostgreSQL 17.12 in Docker, with a 43-case test suite. Seat writes in the tests run as the real allocator role, and permission tests run as the API, AI and jobs roles. Highlights:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Test</th><th>Result</th></tr></thead>
+  <tbody>
+    <tr><td>50 sessions race for the same berth and legs, each holding its transaction open</td><td><span class="pill ok">1 wins, 49 rejected</span></td></tr>
+    <tr><td>Adjacent legs on one berth; two RAC halves on one berth</td><td><span class="pill ok">allowed</span></td></tr>
+    <tr><td>Full booking over RAC halves</td><td><span class="pill ok">rejected</span></td></tr>
+    <tr><td>300 concurrent random holds over 4 berths</td><td><span class="pill ok">20/20 legs filled, 0 overlaps</span></td></tr>
+    <tr><td>Two concurrent refunds exceeding the payment</td><td><span class="pill ok">only one succeeds</span></td></tr>
+    <tr><td>Self-grant, super-admin grant, staff role to passenger, missing approver, wrong scope, flag-only break-glass</td><td><span class="pill ok">all blocked</span></td></tr>
+    <tr><td>API writing seats, AI reading bookings, editing the audit log</td><td><span class="pill ok">all denied</span></td></tr>
+    <tr><td>AI applying a control without a human, self-approval, bot client in production</td><td><span class="pill ok">all blocked</span></td></tr>
+    <tr><td>Stale-epoch allocator attempts a real write</td><td><span class="pill ok">rejected; owner's write lands</span></td></tr>
+    <tr><td>Moving, restoring or extending a role grant</td><td><span class="pill ok">all blocked</span></td></tr>
+    <tr><td>40 simultaneous ticket reservations against a monthly cap of 24</td><td><span class="pill ok">exactly 24 granted</span></td></tr>
+    <tr><td>Forged payment webhook with a guessed id</td><td><span class="pill ok">genuine event still accepted</span></td></tr>
+  </tbody>
+</table></div>
+
+<h3>What running it changed</h3>
+<div class="tablewrap"><table>
+  <thead><tr><th>Found</th><th>Fix</th></tr></thead>
+  <tbody>
+    <tr><td>PostgreSQL 16 cannot enforce the core guarantee on partitioned tables</td><td>Moved to PostgreSQL 17</td></tr>
+    <tr><td>Break-glass bootstrap was blocked by the two-person rule, and its bypass relied on a flag any service could set</td><td>Break-glass now also requires a dedicated database role</td></tr>
+    <tr><td>Conflict errors on partitions name an auto-generated constraint, not <code>no_double_booking</code></td><td>Detect conflicts by error code 23P01</td></tr>
+    <tr><td>A frozen allocator could keep writing after losing its lease</td><td>Lease table with fencing epoch</td></tr>
+  </tbody>
+</table></div>
+<h3>What the independent review changed</h3>
+<p>A separate reviewer read only the reports and SQL and was asked to find what was wrong. It reported 25 issues; each was checked against the files and fixed. The most important:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Found</th><th>Severity</th><th>Fix</th></tr></thead>
+  <tbody>
+    <tr><td>Role grants could be edited after creation, for example moving a Super Admin grant to a passenger</td><td><span class="pill bad">critical</span></td><td>Grants are immutable; checked on every update</td></tr>
+    <tr><td>Commands in one batch decided against the same stale state, so two could win the last seat</td><td><span class="pill bad">critical</span></td><td>Each decision sees the earlier ones in its batch</td></tr>
+    <tr><td>A paid user could lose the seat if the hold timer fired before the confirmation arrived</td><td><span class="pill warn">high</span></td><td>Expiry checks the payment first</td></tr>
+    <tr><td>Risk level of a control change was chosen by the requester; the API could flip kill switches</td><td><span class="pill warn">high</span></td><td>Risk derived by the database; only jobs apply changes</td></tr>
+    <tr><td>Refunds could be approved by nobody</td><td><span class="pill warn">high</span></td><td>Approver with refund rights, or a rule-based system refund from jobs only</td></tr>
+    <tr><td>Changing the partition count live could split a train across two allocators</td><td><span class="pill warn">high</span></td><td>Fixed at start-up; offline rebalance only</td></tr>
+    <tr><td>The AI's "user confirmed" flag was written by the AI itself</td><td><span class="pill warn">medium</span></td><td>Confirmation token from the user's own session</td></tr>
+    <tr><td>Tatkal window counted from the boarding date</td><td><span class="pill warn">medium</span></td><td>Confirmed from sources: counts from the origin date; configurable per window</td></tr>
+  </tbody>
+</table></div>
+<p>The full list of 25 findings and their fixes is in the implementation spec, section 16.3.</p>
+<p>Not yet measured: throughput and latency under load. The Locust stage in section 16 is the first thing to run once the allocator is coded.</p>
+
+<footer>
+  Seat Allocation Engine · System design &amp; architecture report v1.1 · 19 Nov 2026. A learning project modelled on Indian Railways reservations; not affiliated with IRCTC or Indian Railways. Rule values marked "verify" must be checked against current official circulars.
+</footer>
+</main>
+</div>
+
+</html>
