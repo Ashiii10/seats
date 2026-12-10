@@ -113,7 +113,6 @@ An external review found the gaps below. Build them in. When a change lands, upd
 **Doc fixes:**
 - Report §4 caption: the commit is step 8 and the reply to the user is step 10.
 - Report §16 bot stage 4 says "I1–I7"; there are now nine checks, I1–I9.
-- Report header says "VALIDATED"; change it to "database layer tested".
 - Define "ordering" as execution order within one train run and class, recorded in `allocator_seq`. A retried command loses its place.
 
 ## Git

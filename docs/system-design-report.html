@@ -160,7 +160,7 @@ footer { margin-top: 64px; padding-top: 16px; border-top: 1px solid var(--line);
   </div>
 
   <div class="board" role="table" aria-label="Key decisions">
-    <div class="board-head"><span>Key decisions</span><span class="mono">STATUS: VALIDATED ON PG 17.12</span></div>
+    <div class="board-head"><span>Key decisions</span><span class="mono">STATUS: DATABASE LAYER TESTED ON PG 17.12</span></div>
     <div class="board-row"><div class="k">No double booking</div><div class="v">Guaranteed by a PostgreSQL exclusion constraint on (berth, RAC slot, journey legs), so it holds even if application code is wrong.</div></div>
     <div class="board-row"><div class="k">Spikes become a queue</div><div class="v">A waiting room shuffles everyone who arrived before opening time, then admits people at the rate the allocators can serve.</div></div>
     <div class="board-row"><div class="k">One writer per train-class</div><div class="v">Every decision for one train run and class goes through a single allocator process, in order. No lock fights, no retry storms.</div></div>
